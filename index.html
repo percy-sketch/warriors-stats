@@ -142,20 +142,100 @@ svg.court{width:100%;max-width:440px;display:block;margin:0 auto;background:#1b1
 <script>
 'use strict';
 /* =========================================================
-   Warriors Stats — basketball stat logger (all data stays on this phone)
+   Warriors Stats — basketball stat logger
+   Data is saved on this device first (works with no signal);
+   optional sync copies it to the user's own Google Sheet.
    ========================================================= */
 const KEY = 'warriorstats.v1';
+const SKEY = 'warriorstats.sync';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-5);
 
 let S = load();
 function load(){
-  try { const s = JSON.parse(localStorage.getItem(KEY)); if (s && s.v === 1) return s; } catch(e){}
-  return { v:1, teamName:'Waccamaw', email:'', roster:[], games:[] };
+  try { const s = JSON.parse(localStorage.getItem(KEY)); if (s && s.v === 1){ s.deleted ??= {}; return s; } } catch(e){}
+  return { v:1, teamName:'Waccamaw', email:'', roster:[], games:[], deleted:{} };
+}
+function persist(){
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){ toast('⚠️ Could not save — export a backup'); }
 }
 function save(){
-  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){ toast('⚠️ Could not save — export a backup'); }
+  const n = detectChanges();
+  persist();
+  if (n){ saveMeta(); if (syncOn()) syncSoon(); }
+}
+
+/* ---------- change tracking (what needs uploading) ----------
+   Every game and player carries `mod`, the time it last changed on any device.
+   SNAP holds each record as last saved, so save() can tell what changed. */
+let M = loadMeta();
+function loadMeta(){
+  try { const m = JSON.parse(localStorage.getItem(SKEY)); if (m) return { url:'', key:'', rev:0, dirty:{}, ...m }; } catch(e){}
+  return { url:'', key:'', rev:0, dirty:{} };
+}
+function saveMeta(){ try { localStorage.setItem(SKEY, JSON.stringify(M)); } catch(e){} }
+function syncOn(){ return !!(M.url && M.key); }
+function recJSON(r){ const { mod, srev, ...rest } = r; return JSON.stringify(rest); }
+function setJSON(){ return JSON.stringify({ teamName:S.teamName, email:S.email }); }
+let SNAP;
+function snapAll(){
+  SNAP = { g:{}, p:{}, d:{ ...S.deleted }, s:setJSON() };
+  S.games.forEach(g => SNAP.g[g.id] = recJSON(g));
+  S.roster.forEach(p => SNAP.p[p.id] = recJSON(p));
+}
+snapAll();
+function detectChanges(){
+  const now = Date.now(); let n = 0;
+  const ids = new Set();
+  for (const g of S.games){ ids.add(g.id); const j = recJSON(g); if (SNAP.g[g.id] !== j){ SNAP.g[g.id] = j; g.mod = now; M.dirty['g:' + g.id] = 1; n++; } }
+  for (const id in SNAP.g) if (!ids.has(id)) delete SNAP.g[id];
+  for (const p of S.roster){ const j = recJSON(p); if (SNAP.p[p.id] !== j){ SNAP.p[p.id] = j; p.mod = now; M.dirty['p:' + p.id] = 1; n++; } }
+  for (const id in S.deleted) if (SNAP.d[id] !== S.deleted[id]){ SNAP.d[id] = S.deleted[id]; M.dirty['d:' + id] = 1; n++; }
+  const s = setJSON(); if (SNAP.s !== s){ SNAP.s = s; S.setMod = now; M.dirty.s = 1; n++; }
+  return n;
+}
+function markAllDirty(){
+  S.games.forEach(g => M.dirty['g:' + g.id] = 1);
+  S.roster.forEach(p => M.dirty['p:' + p.id] = 1);
+  Object.keys(S.deleted).forEach(id => M.dirty['d:' + id] = 1);
+  M.dirty.s = 1;
+}
+// Put a record from elsewhere (Google or a backup file) in place, keeping its own `mod`.
+function takeRec(k, r, dirty){
+  delete r.srev;
+  const arr = k === 'g' ? S.games : S.roster, i = arr.findIndex(x => x.id === r.id);
+  if (i >= 0) arr[i] = r; else arr.push(r);
+  SNAP[k][r.id] = recJSON(r);
+  if (dirty) M.dirty[k + ':' + r.id] = 1; else delete M.dirty[k + ':' + r.id];
+}
+function takeDel(id, ts, dirty){
+  if ((S.deleted[id] || 0) >= ts) return false;
+  S.deleted[id] = ts; SNAP.d[id] = ts;
+  if (dirty) M.dirty['d:' + id] = 1;
+  const g = S.games.find(x => x.id === id);
+  if (g && (g.mod || 0) <= ts){
+    S.games = S.games.filter(x => x.id !== id); delete SNAP.g[id]; delete M.dirty['g:' + id];
+    if (V.screen === 'game' && V.gameId === id) V.screen = 'home';
+  }
+  return true;
+}
+const deletedAfter = r => S.deleted[r.id] != null && S.deleted[r.id] >= (r.mod || 0);
+// Merge a backup file into this device: nothing here is removed; for a game on both, the newer copy wins.
+function mergeIn(d){
+  let n = 0;
+  for (const [id, ts] of Object.entries(d.deleted || {})) if (takeDel(id, +ts, true)) n++;
+  for (const g of d.games || []){
+    if (deletedAfter(g)) continue;
+    const cur = S.games.find(x => x.id === g.id), a = g.mod || 0, b = cur?.mod || 0;
+    if (!cur || a > b || (a === b && g.events.length > cur.events.length && recJSON(g) !== recJSON(cur))){ takeRec('g', g, true); n++; }
+  }
+  for (const p of d.roster || []){
+    const cur = S.roster.find(x => x.id === p.id);
+    if (!cur || (p.mod || 0) > (cur.mod || 0)){ takeRec('p', p, true); n++; }
+  }
+  if ((d.setMod || 0) > (S.setMod || 0)){ S.teamName = d.teamName; S.email = d.email; S.setMod = d.setMod; SNAP.s = setJSON(); M.dirty.s = 1; n++; }
+  return n;
 }
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
 
@@ -422,6 +502,7 @@ function homeView(){
   }).join('');
   return topBar('Warriors Stats', `${esc(S.teamName)} Varsity Basketball${(w + l) ? ` · ${w}-${l}` : ''}`) + `<div class="wrap">
     <button class="btn red block" onclick="go('newgame')">＋ New Game</button>
+    ${syncOn() ? `<div class="small mute" style="text-align:center;margin-top:8px" onclick="go('settings')">☁︎ ${esc(syncStatus())}</div>` : ''}
     ${!S.roster.length ? `<div class="card" style="margin-top:12px"><b>Start here:</b> add the Warriors roster first. <button class="btn sm" onclick="go('roster')" style="margin-left:6px">Add players</button></div>` : ''}
     <div class="card" style="margin-top:12px"><h2>Games</h2>${items || '<div class="empty">No games yet.</div>'}</div></div>`;
 }
@@ -433,7 +514,7 @@ function rosterView(){
       <b style="width:36px;font-size:18px">#${esc(p.num)}</b><div style="flex:1">${esc(p.name)}${p.active === false ? ' <span class="small mute">(inactive)</span>' : ''}</div>
       <button class="btn sm" onclick="editPlayer('${p.id}')">Edit</button>
       <button class="btn sm" onclick="togglePlayer('${p.id}')">${p.active === false ? 'Restore' : 'Remove'}</button></div>`).join('');
-  return topBar('Roster', 'Warriors players · stays on this phone only') + `<div class="wrap">
+  return topBar('Roster', `Warriors players · ${syncOn() ? 'synced to your Google Sheet' : 'stays on this device only'}`) + `<div class="wrap">
     <div class="card"><h2>Add player</h2>
       <div class="row"><input id="pnum" inputmode="numeric" placeholder="#" style="flex:0 0 72px"><input id="pname" placeholder="Name" onkeydown="if(event.key==='Enter')addPlayer()"></div>
       <button class="btn red block" style="margin-top:8px" onclick="addPlayer()">Add to roster</button></div>
@@ -726,6 +807,7 @@ function downloadCSV(){
 }
 function delGame(){
   if (!confirm('Delete this game and all its stats? This cannot be undone.')) return;
+  S.deleted[V.gameId] = Date.now();
   S.games = S.games.filter(x => x.id !== V.gameId); save(); go('home');
 }
 
@@ -775,8 +857,9 @@ function settingsView(){
   return topBar('Settings') + `<div class="wrap">
     <div class="card"><h2>Team</h2><label class="f">Team name</label><input value="${esc(S.teamName)}" onchange="S.teamName=this.value.trim()||'Waccamaw';save()">
       <label class="f">Send game reports to (email)</label><input type="email" placeholder="you@example.com" value="${esc(S.email)}" onchange="S.email=this.value.trim();save()"></div>
-    <div class="card"><h2>Backup</h2><p class="small mute" style="margin-top:0">Your stats live only on this phone. Export a backup now and then (it saves a file you can keep in Files, iCloud or Google Drive) so nothing is lost if the phone is replaced or Safari data is cleared.</p>
-      <div class="row"><button class="btn" onclick="exportBackup()">⬇ Export backup</button><label class="btn" style="text-align:center">⬆ Restore<input type="file" accept=".json,application/json" style="display:none" onchange="importBackup(this.files[0])"></label></div></div>
+    ${syncCard()}
+    <div class="card"><h2>Backup</h2><p class="small mute" style="margin-top:0">${syncOn() ? 'Your stats are synced to your Google Sheet. A backup file is still a good extra copy now and then.' : 'Your stats live only on this device. Export a backup now and then (it saves a file you can keep in Files, iCloud or Google Drive) so nothing is lost if the device is replaced or Safari data is cleared.'} Restore adds a backup's games to this device; it never removes any.</p>
+      <div class="row"><button class="btn" onclick="exportBackup()">⬇ Export backup</button><label class="btn" style="text-align:center">⬆ Restore<input type="file" accept=".json,application/json" style="display:none" onchange="importBackup(this.files[0]);this.value=''"></label></div></div>
     <div class="card"><h2>How to log</h2><ul class="insights small">
       <li>Tap a <b>player</b>, then a <b>stat</b> — or a stat, then the player.</li>
       <li>After a made basket, tap who <b>assisted</b> (or "No assist").</li>
@@ -785,23 +868,182 @@ function settingsView(){
       <li>Use <b>⇄ Subs</b> to keep the five on the floor right — that's what powers +/-.</li>
       <li>Mistake? <b>↶ Undo</b> removes the last entry; the Play Log lets you delete any entry.</li>
       <li>Team fouls turn red at 5 in a quarter (bonus).</li></ul></div>
-    <p class="small mute" style="text-align:center">Warriors Stats · v1.0</p></div>`;
+    <p class="small mute" style="text-align:center">Warriors Stats · v1.1</p></div>`;
 }
 function exportBackup(){ download(`warriors-stats-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(S, null, 1), 'application/json'); }
 function importBackup(file){
   if (!file) return;
   const r = new FileReader();
-  r.onload = () => { try { const d = JSON.parse(r.result); if (d.v !== 1 || !Array.isArray(d.games)) throw 0;
-    if (!confirm(`Restore backup with ${d.games.length} games and ${d.roster.length} players? This replaces what's on this phone.`)) return;
-    S = d; save(); toast('Backup restored'); go('home'); } catch(e){ toast('That file is not a Warriors Stats backup'); } };
+  r.onload = () => {
+    let d;
+    try { d = JSON.parse(r.result); if (d.v !== 1 || !Array.isArray(d.games) || !Array.isArray(d.roster)) throw 0; }
+    catch(e){ toast('That file is not a Warriors Stats backup'); return; }
+    if (!confirm(`Add what's in this backup (${d.games.length} games, ${d.roster.length} players) to this device?\n\nNothing already here is removed. If a game is in both, the more recently changed copy is kept.`)) return;
+    const n = mergeIn(d); persist(); saveMeta(); if (syncOn()) syncSoon(500);
+    toast(n ? `Restored: ${n} item${n === 1 ? '' : 's'} added or updated` : 'Nothing new in that backup'); go('home');
+  };
   r.readAsText(file);
 }
 
+/* =========================================================
+   SYNC WITH GOOGLE
+   Talks to a small Apps Script web app in the user's own Google Sheet
+   (google-sync/Code.gs, set up per SYNC-SETUP.md). Each sync sends what
+   changed here and gets back what changed on the other device.
+   ========================================================= */
+const SETUP_URL = 'https://github.com/percy-sketch/warriors-stats/blob/main/SYNC-SETUP.md';
+let syncing = false, syncT = null, syncAgain = false;
+function syncSoon(ms = 6000){ clearTimeout(syncT); syncT = setTimeout(() => syncNow(), ms); }
+const pendingCount = () => Object.keys(M.dirty).length;
+function when(ts){
+  const d = new Date(ts), t = d.toLocaleTimeString(undefined, {hour:'numeric', minute:'2-digit'});
+  return d.toDateString() === new Date().toDateString() ? t : d.toLocaleDateString(undefined, {month:'short', day:'numeric'}) + ' ' + t;
+}
+function syncStatus(){
+  const p = pendingCount();
+  if (syncing) return 'Syncing…';
+  if (p && !navigator.onLine) return `No signal: ${p} change${p === 1 ? '' : 's'} saved here, will upload later`;
+  if (M.err) return `Sync problem: ${M.err}${p ? ` (${p} change${p === 1 ? '' : 's'} waiting)` : ''}`;
+  if (p) return `${p} change${p === 1 ? '' : 's'} waiting to upload`;
+  return M.last ? `Synced ${when(M.last)}` : 'Not synced yet';
+}
+function gameSummary(g){
+  const t = tally(g), u = t.us.pts, o = t.them.pts;
+  return {
+    line: [g.date || '', g.opp, g.home ? 'Home' : 'Away', u, o, g.final ? (u > o ? 'W' : u < o ? 'L' : 'T') : '', g.final ? 'Final' : 'In progress'],
+    players: sortedPlayerIds(g, t).map(id => { const b = {...blank(), ...t.players[id]};
+      return [g.date || '', g.opp, pLabel(id), b.pts, b.fgm, b.fga, b.tpm, b.tpa, b.ftm, b.fta, b.or, b.dr, b.or + b.dr, b.ast, b.stl, b.blk, b.to, b.pf, b.pm]; })
+  };
+}
+async function syncNow(manual){
+  if (!syncOn()) return;
+  if (syncing){ syncAgain = true; return; }
+  if (!navigator.onLine && !manual) return;
+  syncing = true; clearTimeout(syncT); refreshStatus();
+  const req = { key:M.key, since:M.rev || 0, games:[], roster:[], deleted:{}, summ:{} }, sent = {};
+  let peopleChanged = false;
+  for (const k of Object.keys(M.dirty)){
+    const t = k[0], id = k.slice(2);
+    if (t === 'g'){ const g = S.games.find(x => x.id === id); if (g){ req.games.push(g); sent[k] = SNAP.g[id]; } else delete M.dirty[k]; }
+    else if (t === 'p'){ const p = player(id); if (p){ req.roster.push(p); sent[k] = SNAP.p[id]; peopleChanged = true; } else delete M.dirty[k]; }
+    else if (t === 'd'){ if (S.deleted[id] != null){ req.deleted[id] = S.deleted[id]; sent[k] = S.deleted[id]; } else delete M.dirty[k]; }
+    else if (k === 's'){ req.settings = { teamName:S.teamName, email:S.email, mod:S.setMod || 0 }; sent.s = SNAP.s; peopleChanged = true; }
+  }
+  // readable rows for the Sheet's Games / Player Stats tabs (all games if names may have changed)
+  for (const g of (peopleChanged ? S.games : req.games)) req.summ[g.id] = gameSummary(g);
+  let changes = 0;
+  try {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 45000);
+    let res;
+    try { res = await fetch(M.url, { method:'POST', body:JSON.stringify(req), signal:ctl.signal }); }
+    finally { clearTimeout(timer); }
+    let j; try { j = await res.json(); } catch(e){ throw new Error('Google sent back an unexpected page. Check the sync address and that the web app is deployed for "Anyone"'); }
+    if (!j.ok) throw new Error(j.error || 'sync failed');
+    if (j.reset){ markAllDirty(); M.rev = 0; syncAgain = true; }
+    else {
+      // uploaded records that haven't been changed again since are done
+      for (const k in sent){
+        const t = k[0], id = k.slice(2);
+        const now = t === 'g' ? SNAP.g[id] : t === 'p' ? SNAP.p[id] : t === 'd' ? S.deleted[id] : SNAP.s;
+        if (now === sent[k]) delete M.dirty[k];
+      }
+      changes = applyRemote(j);
+      M.rev = j.rev;
+    }
+    M.last = Date.now(); M.err = '';
+    if (manual) toast(changes ? `Synced: ${changes} update${changes === 1 ? '' : 's'} from Google` : 'Synced');
+  } catch(e){
+    M.err = e.name === 'AbortError' ? 'Google took too long to answer' : e instanceof TypeError ? 'could not reach Google' : (e.message || 'sync failed');
+    if (manual) toast('Sync failed: ' + M.err);
+  } finally {
+    syncing = false; saveMeta();
+    if (changes) persist();
+    if (changes || V.screen !== 'game') refreshStatus(true);
+    if (syncAgain){ syncAgain = false; syncSoon(1500); }
+  }
+}
+// Take what Google sent back. A record changed here more recently than Google's copy is kept.
+function applyRemote(j){
+  let n = 0;
+  for (const [id, ts] of Object.entries(j.deleted || {})) if (takeDel(id, +ts, false)) n++;
+  for (const g of j.games || []){
+    if (deletedAfter(g)) continue;
+    const cur = S.games.find(x => x.id === g.id);
+    if (cur && (cur.mod || 0) > (g.mod || 0)) continue;
+    if (cur && recJSON(cur) === recJSON(g)){ cur.mod = g.mod; continue; }
+    takeRec('g', g, false); n++;
+  }
+  for (const p of j.roster || []){
+    const cur = S.roster.find(x => x.id === p.id);
+    if (cur && (cur.mod || 0) > (p.mod || 0)) continue;
+    if (cur && recJSON(cur) === recJSON(p)){ cur.mod = p.mod; continue; }
+    takeRec('p', p, false); n++;
+  }
+  const st = j.settings;
+  if (st && (st.mod || 0) >= (S.setMod || 0)){
+    if (st.teamName !== S.teamName || st.email !== S.email) n++;
+    S.teamName = st.teamName || S.teamName; S.email = st.email ?? S.email; S.setMod = st.mod || 0;
+    SNAP.s = setJSON(); delete M.dirty.s;
+  }
+  return n;
+}
+// Re-draw without interrupting: never while typing or answering a follow-up prompt.
+function refreshStatus(full){
+  const a = document.activeElement;
+  if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return;
+  if (V.screen === 'game' && (V.follow.length || !full)) return;
+  if (full || V.screen === 'settings' || V.screen === 'home') render();
+}
+function syncCard(){
+  if (!syncOn()) return `<div class="card"><h2>Sync with Google</h2>
+    <p class="small mute" style="margin-top:0">Keep this device and your other one (iPhone ⇄ iPad) in step by saving your stats to a Google Sheet you own. Stats still save here first, so it works with no signal and catches up later. One-time setup: <a href="${SETUP_URL}" target="_blank" style="color:#fff">instructions</a>.</p>
+    <label class="f">Sync address (web app URL)</label><input id="syurl" placeholder="https://script.google.com/macros/s/…/exec" autocapitalize="off" autocorrect="off" spellcheck="false" oninput="splitCode()">
+    <label class="f">Sync key</label><input id="sykey" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <button class="btn red block" style="margin-top:10px" onclick="turnOnSync()">Turn on sync</button>
+    <p class="small mute">Setting up a second device? On the first one tap <b>Copy setup for another device</b>, then paste into the sync address box here. The key fills in by itself.</p></div>`;
+  return `<div class="card"><h2>Sync with Google</h2>
+    <p style="margin:0 0 10px">${M.err && !syncing ? '⚠️' : '☁︎'} ${esc(syncStatus())}</p>
+    <div class="row"><button class="btn" onclick="syncNow(true)">↻ Sync now</button><button class="btn" onclick="copySyncCode()">Copy setup for another device</button></div>
+    <p class="small mute">Syncs by itself after each change whenever there's signal. If the same game is changed on both devices, the most recent change wins, so log each game on one device at a time.</p>
+    <button class="btn sm" onclick="turnOffSync()">Turn off sync on this device</button></div>`;
+}
+function splitCode(){
+  const u = $('#syurl'); if (!u || !u.value.includes('#')) return;
+  const [a, b] = u.value.trim().split('#'); u.value = a; if (b) $('#sykey').value = b;
+}
+async function turnOnSync(){
+  splitCode();
+  const url = $('#syurl').value.trim(), key = $('#sykey').value.trim();
+  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)){ toast('The sync address should start with https://script.google.com and end with /exec'); return; }
+  if (!key){ toast('Enter the sync key'); return; }
+  M = { url, key, rev:0, dirty:{} }; markAllDirty(); saveMeta();
+  document.activeElement?.blur?.();
+  render(); await syncNow(true);
+}
+async function copySyncCode(){
+  const code = `${M.url}#${M.key}`;
+  try { await navigator.clipboard.writeText(code); toast('Copied. Paste it into Settings on the other device'); }
+  catch(e){ prompt('Copy this and paste it into Settings on the other device:', code); }
+}
+function turnOffSync(){
+  if (!confirm('Turn off sync on this device? Your stats stay on this device and in your Google Sheet; they just stop updating each other.')) return;
+  M = { url:'', key:'', rev:0, dirty:{} }; saveMeta(); render();
+}
+document.addEventListener('visibilitychange', () => {
+  if (!syncOn()) return;
+  if (document.visibilityState === 'visible') syncSoon(500);
+  else if (pendingCount()) syncNow();   // app going to the background: try to upload now
+});
+window.addEventListener('online', () => { if (syncOn()) syncSoon(1000); });
+window.addEventListener('offline', () => refreshStatus());
+setInterval(() => { if (syncOn() && document.visibilityState === 'visible') syncNow(); }, 90000);
+
 /* ---------- toast ---------- */
 let toastT;
-function toast(msg){ const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1300); }
+function toast(msg){ const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), Math.max(1300, msg.length * 55)); }
 
 render();
+if (syncOn()) syncSoon(800);
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script>
 </body>

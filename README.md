@@ -6,4 +6,4 @@ A phone app (installable web app) for logging Waccamaw Warriors varsity basketba
 - Box score, shooting percentages, offensive/defensive rebounds, assists, turnovers, +/-
 - Game Report with automatic analysis, email/share, CSV export, and season averages
 
-All roster and game data is stored only on the phone that uses the app; nothing is uploaded here.
+Stats are saved on the device first, so the app works with no signal. Optional **sync with Google** keeps an iPhone and iPad in step through a private Google Sheet you own. See [SYNC-SETUP.md](SYNC-SETUP.md). Nothing is ever uploaded to this repository.
